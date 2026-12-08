@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spy mode</title>
+<style>
+body { margin:0; height: 100dvh; display:flex; flex-direction:column; }
+input, textarea, button { font:inherit; }
+#header button { background:transparent; color:#fff; border:1px solid #fff; padding:5px; font-weight:bold; }
+#header { background:#444; color:#fff; border:3px solid #000; }
+#header > * { margin:3px; }
+#header > *:empty, #questionwrapper:has(#question:empty) { display:none; }
+.hidden { display:none }
+b ~ #question:empty { display:none; }
+#questionwrapper { background:#222; border:3px solid #000; }
+#question { padding:0 10px; }
+#info { text-align:center; margin:4px; }
+#log { flex:1; overflow-y:scroll; padding:3px; }
+#question, .msg { margin:4px 0; white-space:pre-wrap; }
+.you, .stranger1 { color:#f00; }
+.stranger, .stranger2 { color:#00f; }
+.pending { opacity:0.5; }
+form { display:flex; }
+textarea { flex:1; padding:4px; field-sizing:content; resize:none; max-height:50vh; }
+</style>
+</head>
+<body>
+<div id="header">
+	<form id="spyform" class="hidden">
+		<textarea id="spytext" maxlength="1000" autocomplete="off"></textarea>
+		<input id="askstop" type="submit" value="Ask">
+	</form>
+	<div id="questionwrapper">
+		<b>Question to discuss:</b>
+		<div id="question"></div>
+	</div>
+	<div id="info"></div>
+</div>
+<div id="log"></div>
+<form id="strangerform">
+	<input id="startstop" type="button" value="Start">
+	<textarea id="strangertext" autocomplete="off"></textarea>
+	<input id="send" type="submit" value="Send">
+</form>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const get = id => document.getElementById(id);
+// autoConnect is off: nothing connects until the user presses Start or Ask
+// A stuck attempt is abandoned after 8s and retried quickly (the defaults wait 20s, then up to 7.5s more)
+const socket = io({ autoConnect:false, timeout:8000, reconnectionDelay:500, reconnectionDelayMax:2000 });
+let userHash = null;
+let spy = false
+let question = '';
+let num = 0;
+let messages = []; // confirmed by the server
+let pending = []; // typed by me, not confirmed yet
+let status = 'idle'; // idle, waiting, chatting, ended (the other side left) or closed (I ended it)
+let partnerOnline = true;
+let failedAttempts = 0;
+function render() {
+	get('info').textContent = '';
+	if(status === 'idle') {
+		const spybutton = document.createElement('button');
+		spybutton.textContent = 'ask a question';
+		spybutton.onclick = () => {
+			spy = true;
+			get('spyform').classList.remove('hidden');
+			get('strangerform').classList.add('hidden');
+			get('info').textContent = 'Ask a question and watch two strangers discuss it.';
+			get('spytext').focus();
+		}
+		const startbutton = document.createElement('button');
+		startbutton.textContent = 'Start';
+		startbutton.onclick = () => {
+			startOrStop();
+		}
+		get('info').append('Press ', startbutton, ' to discuss a question with a stranger, or ', spybutton, '.');
+	} else if(status === 'closed') {
+		get('info').textContent = 'You have disconnected.';
+	} else if(status === 'ended') {
+		get('info').textContent = spy? 'The conversation has ended.': 'The stranger has left.';
+	} else if(!socket.connected && failedAttempts) {
+		get('info').textContent = `No connection, still trying… (attempt ${failedAttempts+1})`;
+	} else if(!socket.connected) {
+		get('info').textContent = 'Connecting…';
+	} else if(status === 'waiting') {
+		get('info').textContent = spy? 'Waiting for two strangers to join…': 'Looking for a stranger…';
+	} else if(!partnerOnline) {
+		get('info').textContent = spy? 'A stranger lost connection, waiting for them…': 'The stranger lost connection, waiting for them…';
+	}
+	if(spy) {
+		const wasDisabled = get('spytext').disabled;
+		get('spytext').disabled = get('askstop').disabled = socket.active;
+		get('askstop').value = socket.active? 'Stop': 'Ask';
+		if(!getSelection().toString() && wasDisabled && !get('spytext').disabled) {
+			get('spytext').focus();
+		}
+	} else {
+		const wasDisabled = get('strangertext').disabled;
+		get('strangertext').disabled = get('send').disabled = !(socket.active && status === 'chatting');
+		get('startstop').value = socket.active? 'Stop': 'Start';
+		if(!getSelection().toString() && wasDisabled && !get('strangertext').disabled) {
+			get('strangertext').focus();
+		}
+	}
+}
+function createMessageDiv(message) {
+	const div = document.createElement('div');
+	div.className = 'msg';
+	const label = document.createElement('strong');
+	label.textContent = { you:'You', stranger:'Stranger', stranger1:'Stranger 1', stranger2:'Stranger 2' }[message.sender]+': ';
+	label.className = message.sender;
+	div.append(label, message.text);
+	return div;
+}
+function startOrStop() {
+	if(socket.active) {
+		status = 'closed';
+		socket.disconnect();
+		render();
+		return;
+	}
+	userHash = null;
+	num = 0;
+	messages = [];
+	pending = [];
+	get('log').textContent = '';
+	partnerOnline = true;
+	failedAttempts = 0;
+	status = 'waiting';
+	socket.connect(); // the 'connect' handler sends the join
+	render();
+}
+socket.on('connect_error', () => {
+	failedAttempts++;
+	render();
+});
+socket.on('connect', () => {
+	failedAttempts = 0;
+	// Without a userHash the server treats us as a new user, and a question makes a new user the spy
+	socket.emit('join', { userHash, seen:messages.length, question:spy? question: '' });
+	// Resend anything the server never confirmed (the server ignores repeats)
+	for(const msg of pending) {
+		socket.emit('send', msg);
+	}
+	render();
+});
+socket.on('disconnect', render);
+socket.on('status', (serverStatus) => {
+	status = serverStatus.status;
+	partnerOnline = serverStatus.partnerOnline;
+	if(serverStatus.userHash) {
+		userHash = serverStatus.userHash;
+	}
+	if(serverStatus.question) {
+		get('question').textContent = serverStatus.question;
+	}
+	if(status === 'ended') {
+		socket.disconnect();
+	}
+	render();
+});
+socket.on('messages', ({ start, list }) => {
+	if(start > messages.length) { // We missed something, ask the server to catch us up
+		socket.emit('join', { userHash, seen:messages.length });
+		return;
+	}
+	for(let i = 0; i < list.length; i++) {
+		if(start+i < messages.length) { // A catch-up after reconnecting can resend messages we already have
+			continue;
+		}
+		const message = list[i];
+		messages.push(message);
+		if(message.sender === 'you') {
+			pending = pending.filter(pendingmessage => pendingmessage.num !== message.num);
+			get('pending'+message.num)?.remove();
+		}
+		// Confirmed messages go above the pending ones, which stay at the bottom
+		get('log').insertBefore(createMessageDiv(message), get('log').querySelector('.pending'));
+	}
+	if(!getSelection().toString()) {
+		get('log').scrollTop = get('log').scrollHeight;
+	}
+});
+get('strangerform').onsubmit = (event) => {
+	event.preventDefault();
+	const text = get('strangertext').value.trim();
+	if(!text) {
+		return;
+	}
+	num++;
+	const newMessage = { num, text, sender:'you' };
+	pending.push(newMessage);
+	if(socket.connected) {
+		socket.emit('send', newMessage);
+	}
+	get('strangertext').value = '';
+	const div = createMessageDiv(newMessage);
+	div.classList.add('pending');
+	div.id = 'pending'+num;
+	get('log').appendChild(div);
+	get('log').scrollTop = get('log').scrollHeight;
+};
+get('spyform').onsubmit = (event) => {
+	event.preventDefault();
+	question = get('spytext').value.trim();
+	if(!question && !socket.active) {
+		return;
+	}
+	startOrStop();
+};
+get('strangertext').onkeydown = get('spytext').onkeydown = (event) => {
+	if(event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+		event.preventDefault();
+		event.target.parentNode.requestSubmit();
+	}
+};
+get('startstop').onclick = startOrStop;
+window.addEventListener('pagehide', () => {
+	if(socket.active && userHash) {
+		navigator.sendBeacon('/leave', userHash);
+	}
+});
+render();
+</script>
+</body>
+</html>
